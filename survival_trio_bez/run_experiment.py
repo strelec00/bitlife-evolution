@@ -17,7 +17,7 @@ from pathlib import Path
 
 import numpy as np
 
-from survival_common import GENERATIONS, POP, SimParams
+from survival_common import GENERATIONS, POP, SEASON_LENGTH, SimParams
 from survival_training import Trainer
 
 
@@ -27,7 +27,7 @@ def main():
     parser.add_argument("--seed", type=int, default=0, help="RNG seed (reproducible)")
     parser.add_argument("--gens", type=int, default=GENERATIONS, help="generations to train")
     parser.add_argument("--pop", type=int, default=POP, help="population size per team")
-    parser.add_argument("--season-length", type=int, default=1,
+    parser.add_argument("--season-length", type=int, default=SEASON_LENGTH,
                         help="generations per season before it changes")
     parser.add_argument("--out", type=Path, default=None,
                         help="output dir (default: outputs/run_<seed>)")
@@ -46,6 +46,7 @@ def main():
     trainer.save_best_genomes(out_dir / "best_genomes.json")
     trainer.save_metrics(out_dir / "metrics.csv")
     trainer.save_summary(out_dir / "summary.json", seed=args.seed)
+    trainer.save_last_generation(out_dir / "last_generation.csv")
     print(f"done. artifacts in {out_dir}")
 
 

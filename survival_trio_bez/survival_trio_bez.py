@@ -21,6 +21,7 @@ from survival_common import (
     LABELS,
     MOUNTAIN_COLOR_ARR,
     RIVER_COLOR_ARR,
+    SEASON_LENGTH,
     SEASON_TINTS,
     SimParams,
     STEPS_PER_FRAME,
@@ -54,7 +55,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--seed", type=int, default=None, help="RNG seed (reproducible run)")
     parser.add_argument("--gens", type=int, default=GENERATIONS, help="generations to train")
-    parser.add_argument("--season-length", type=int, default=1,
+    parser.add_argument("--season-length", type=int, default=SEASON_LENGTH,
                         help="generations per season before it changes")
     args = parser.parse_args()
 
@@ -78,15 +79,8 @@ def main():
     ax_fit.set_ylabel("fitness")
     ax_fit.set_title("learning curves (background = season)")
     ax_fit.grid(alpha=0.3)
-    fit_lines_best = [
-        ax_fit.plot([], [], color=TEAM_COLORS[t], linewidth=2, label=f"{LABELS[t]} best")[0]
-        for t in range(3)
-    ]
     fit_lines_mean = [
-        ax_fit.plot(
-            [], [], color=TEAM_COLORS[t], linewidth=1, alpha=0.4,
-            linestyle="--", label=f"{LABELS[t]} mean"
-        )[0]
+        ax_fit.plot([], [], color=TEAM_COLORS[t], linewidth=2, label=LABELS[t])[0]
         for t in range(3)
     ]
     ax_fit.legend(ncol=3, fontsize=8, loc="upper left")
@@ -97,8 +91,7 @@ def main():
 
     def update_fit_lines():
         for t in range(3):
-            x = list(range(len(trainer.history_best[t])))
-            fit_lines_best[t].set_data(x, trainer.history_best[t])
+            x = list(range(len(trainer.history_mean[t])))
             fit_lines_mean[t].set_data(x, trainer.history_mean[t])
         # Shade newly completed generations by their season.
         for g in range(season_bands_drawn["n"], len(trainer.history_season)):

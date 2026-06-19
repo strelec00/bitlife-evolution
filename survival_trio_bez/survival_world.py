@@ -7,28 +7,23 @@ friendly: they never attack each other, they avoid overlapping, and a kin-cohesi
 gene pulls them together. All per-episode tunables come from a :class:`SimParams`.
 """
 
+import json
+from pathlib import Path
+
 import numpy as np
 
 from survival_common import (
     CARDINALS,
     CORNERS,
-    G_FAR_AGGRO,
-    G_FOOD_PULL,
-    G_HUNGER_FOOD,
-    G_KIN_COHESION,
-    G_MOUNTAIN_PULL,
-    G_NEAR_AGGRO,
-    G_OVERSIZE_AVERSION,
-    G_RANDOMNESS,
-    G_REPRO_EAGERNESS,
-    G_RIVER_PULL,
-    G_STAY_PENALTY,
-    G_WALL_REPULSION,
+    NN_HIDDEN,
+    NN_HIDDEN2,
+    NN_INPUT,
+    NN_OUTPUT,
 )
 
 
 class Creature:
-    __slots__ = ("uid", "team_id", "cells", "hunger", "alive", "move_skip_counter")
+    __slots__ = ("uid", "team_id", "cells", "hunger", "alive", "move_skip_counter", "stationary_steps", "steps_since_ate", "last_action")
 
     def __init__(self, team_id, cells, uid=-1):
         self.uid = uid
@@ -37,6 +32,9 @@ class Creature:
         self.hunger = 0
         self.alive = True
         self.move_skip_counter = 0
+        self.stationary_steps = 0
+        self.steps_since_ate = 0
+        self.last_action = -1   # -1 = no action yet; 0-3 = last CARDINALS index taken
 
     def centroid(self):
         n = len(self.cells)
@@ -103,6 +101,28 @@ def _spawn_biomes(rng_, params):
     return mountains, rivers
 
 
+_BIOMES_CACHE = Path(__file__).with_name("biomes.json")
+
+
+def load_or_create_biomes(rng_, params, cache_path=None):
+    """Load biomes from cache file if it exists; otherwise generate and save."""
+    path = Path(cache_path) if cache_path is not None else _BIOMES_CACHE
+    if path.exists():
+        data = json.loads(path.read_text(encoding="utf-8"))
+        mountains = set(tuple(c) for c in data["mountains"])
+        rivers = set(tuple(c) for c in data["rivers"])
+        all_cells = mountains | rivers
+        if not any(r >= params.board or c >= params.board for r, c in all_cells):
+            return mountains, rivers
+        print(f"[biomes] cache board size mismatch, regenerating {path.name}")
+    mountains, rivers = _spawn_biomes(rng_, params)
+    path.write_text(
+        json.dumps({"mountains": sorted(mountains), "rivers": sorted(rivers)}, indent=2),
+        encoding="utf-8",
+    )
+    return mountains, rivers
+
+
 def _nearest_to(centroid, targets):
     if not targets:
         return None, 10**9
@@ -115,105 +135,137 @@ def _nearest_to(centroid, targets):
     return best, best_d
 
 
-def _two_nearest_bodies(centroid, bodies):
-    """Return up to two (target_cell, size) for the nearest blobs in ``bodies``."""
-    out = []
+def _nearest_body(centroid, bodies):
+    """Return (target_cell, size, dist) for the nearest blob in ``bodies``."""
+    best_t, best_s, best_d = None, 0, 10**9
     for b in bodies:
         if not b:
             continue
         et, ed = _nearest_to(centroid, b)
-        out.append((ed, et, len(b)))
-    out.sort(key=lambda x: x[0])
-    return [(t, s) for _, t, s in out[:2]]
+        if et is not None and ed < best_d:
+            best_d, best_t, best_s = ed, et, len(b)
+    return best_t, best_s, best_d
 
 
-def _decide_move(genome, cr, enemy_bodies, mate_cells, collision_cells,
-                 food_cells, mountains, rivers, params, rng_):
-    centroid = cr.centroid()
-    centroid_r, centroid_c = centroid
+def _build_inputs(cr, food_cells, enemy_bodies, mountains, rivers, params):
+    """Build the 19-element sensor vector fed into the creature's neural network.
+
+    Index  Signal
+    -----  ------
+    0-1    Nearest food direction (row, col): -1/0/1 each
+    2      Nearest food proximity: 1.0 = on top of it, 0.0 = far away
+    3      Hunger level normalised 0-1
+    4      Own size relative to oversize threshold
+    5-6    Nearest enemy direction (row, col): -1/0/1 each
+    7      Size ratio vs nearest enemy (own/enemy), capped at 3; >1 means larger
+    8      Nearest enemy proximity: 1.0 = adjacent, 0.0 = far away
+    9-10   Nearest mountain direction (row, col)
+    11-12  Nearest river direction (row, col)
+    13     Distance to TOP wall: 1.0 = at top edge, 0.0 = at bottom edge
+    14     Distance to BOTTOM wall: 1.0 = at bottom edge, 0.0 = at top edge
+    15     Distance to LEFT wall: 1.0 = at left edge, 0.0 = at right edge
+    16     Distance to RIGHT wall: 1.0 = at right edge, 0.0 = at left edge
+    17     Currently on river: 1.0 / 0.0
+    18     Currently on mountain: 1.0 / 0.0
+    19     Satiation: 1.0 = just ate, decays toward 0 over max_hunger steps
+    20-23  Last action one-hot: [up, down, left, right]; all zeros on first step
+    """
+    centroid_r, centroid_c = cr.centroid()
     size_self = len(cr.cells)
     board = params.board
+    inp = np.zeros(NN_INPUT)
 
-    food_t, _ = _nearest_to(centroid, food_cells) if food_cells else (None, 0)
-    enemies = _two_nearest_bodies(centroid, enemy_bodies)
-    mtn_t, _ = _nearest_to(centroid, mountains) if mountains else (None, 0)
-    riv_t, _ = _nearest_to(centroid, rivers) if rivers else (None, 0)
-    mate_t, _ = _nearest_to(centroid, mate_cells) if mate_cells else (None, 0)
+    # Food direction + proximity (0-2)
+    if food_cells:
+        ft, fd = _nearest_to((centroid_r, centroid_c), food_cells)
+        if ft is not None:
+            inp[0] = float(np.sign(ft[0] - centroid_r))
+            inp[1] = float(np.sign(ft[1] - centroid_c))
+            inp[2] = 1.0 - fd / (board * 2.0)
 
-    pref_r = pref_c = 0.0
+    # Hunger & size (3-4)
+    inp[3] = min(1.0, cr.hunger / max(1, params.max_hunger))
+    inp[4] = size_self / max(1, params.big_size_threshold)
 
-    if food_t is not None:
-        hunger_factor = 1.0 + genome[G_HUNGER_FOOD] * (cr.hunger / params.max_hunger)
-        oversize_factor = 1.0
-        if size_self > params.big_size_threshold and genome[G_OVERSIZE_AVERSION] > 0:
-            excess_norm = (size_self - params.big_size_threshold) / params.big_size_threshold
-            oversize_factor = max(0.0, 1.0 - genome[G_OVERSIZE_AVERSION] * excess_norm)
-        scale = genome[G_FOOD_PULL] * hunger_factor * oversize_factor
-        pref_r += scale * np.sign(food_t[0] - centroid_r)
-        pref_c += scale * np.sign(food_t[1] - centroid_c)
+    # Nearest enemy: direction + size ratio + proximity (5-8)
+    et, es, ed = _nearest_body((centroid_r, centroid_c), enemy_bodies)
+    if et is not None:
+        inp[5] = float(np.sign(et[0] - centroid_r))
+        inp[6] = float(np.sign(et[1] - centroid_c))
+        inp[7] = min(3.0, size_self / max(1, es))
+        inp[8] = 1.0 - ed / (board * 2.0)
 
-    if len(enemies) >= 1:
-        et, esize = enemies[0]
-        ratio = size_self / max(1, esize)
-        strength = genome[G_NEAR_AGGRO] * (ratio - 1.0)
-        pref_r += strength * np.sign(et[0] - centroid_r)
-        pref_c += strength * np.sign(et[1] - centroid_c)
+    # Nearest mountain direction (9-10)
+    if mountains:
+        mt, _ = _nearest_to((centroid_r, centroid_c), mountains)
+        if mt is not None:
+            inp[9]  = float(np.sign(mt[0] - centroid_r))
+            inp[10] = float(np.sign(mt[1] - centroid_c))
 
-    if len(enemies) >= 2:
-        et2, esize2 = enemies[1]
-        ratio2 = size_self / max(1, esize2)
-        strength2 = genome[G_FAR_AGGRO] * (ratio2 - 1.0)
-        pref_r += strength2 * np.sign(et2[0] - centroid_r)
-        pref_c += strength2 * np.sign(et2[1] - centroid_c)
+    # Nearest river direction (11-12)
+    if rivers:
+        rt, _ = _nearest_to((centroid_r, centroid_c), rivers)
+        if rt is not None:
+            inp[11] = float(np.sign(rt[0] - centroid_r))
+            inp[12] = float(np.sign(rt[1] - centroid_c))
 
-    if mate_t is not None:
-        pref_r += genome[G_KIN_COHESION] * np.sign(mate_t[0] - centroid_r)
-        pref_c += genome[G_KIN_COHESION] * np.sign(mate_t[1] - centroid_c)
+    # Four directional wall distances (13-16): 1.0 = right against that wall
+    bm1 = board - 1
+    inp[13] = 1.0 - centroid_r / bm1   # top
+    inp[14] = centroid_r / bm1          # bottom
+    inp[15] = 1.0 - centroid_c / bm1   # left
+    inp[16] = centroid_c / bm1          # right
 
-    if mtn_t is not None:
-        pref_r += genome[G_MOUNTAIN_PULL] * np.sign(mtn_t[0] - centroid_r)
-        pref_c += genome[G_MOUNTAIN_PULL] * np.sign(mtn_t[1] - centroid_c)
+    # Terrain flags (17-18)
+    if rivers and any(c in rivers for c in cr.cells):
+        inp[17] = 1.0
+    if mountains and any(c in mountains for c in cr.cells):
+        inp[18] = 1.0
 
-    if riv_t is not None:
-        pref_r += genome[G_RIVER_PULL] * np.sign(riv_t[0] - centroid_r)
-        pref_c += genome[G_RIVER_PULL] * np.sign(riv_t[1] - centroid_c)
+    # Satiation (19): 1.0 right after eating, decays to 0 over max_hunger steps
+    inp[19] = max(0.0, 1.0 - cr.steps_since_ate / max(1, params.max_hunger))
 
-    if genome[G_WALL_REPULSION] != 0.0:
-        wr = params.wall_repulsion_range
-        gw = genome[G_WALL_REPULSION]
-        dist_top = centroid_r
-        dist_bot = (board - 1) - centroid_r
-        dist_lft = centroid_c
-        dist_rgt = (board - 1) - centroid_c
-        if dist_top < wr:
-            pref_r += gw * (wr - dist_top)
-        if dist_bot < wr:
-            pref_r -= gw * (wr - dist_bot)
-        if dist_lft < wr:
-            pref_c += gw * (wr - dist_lft)
-        if dist_rgt < wr:
-            pref_c -= gw * (wr - dist_rgt)
+    # Last action one-hot (20-23): gives the network momentum / direction persistence
+    if cr.last_action >= 0:
+        inp[20 + cr.last_action] = 1.0
 
-    pref_r += genome[G_RANDOMNESS] * (rng_.random() - 0.5) * 2
-    pref_c += genome[G_RANDOMNESS] * (rng_.random() - 0.5) * 2
+    return inp
 
-    scored = []
-    for dr, dc in CARDINALS:
-        s = dr * pref_r + dc * pref_c
-        if (dr, dc) == (0, 0):
-            s -= genome[G_STAY_PENALTY]
-        s += rng_.random() * 1e-3
-        scored.append((s, dr, dc))
-    scored.sort(reverse=True)
 
-    for _, dr, dc in scored:
+def _nn_forward(genome, inputs):
+    """Three-layer feedforward: inputs -> tanh hidden1 -> tanh hidden2 -> linear output."""
+    s1 = NN_HIDDEN * NN_INPUT
+    s2 = s1 + NN_HIDDEN
+    s3 = s2 + NN_HIDDEN2 * NN_HIDDEN
+    s4 = s3 + NN_HIDDEN2
+    s5 = s4 + NN_OUTPUT * NN_HIDDEN2
+    w1 = genome[:s1].reshape(NN_HIDDEN, NN_INPUT)
+    b1 = genome[s1:s2]
+    w2 = genome[s2:s3].reshape(NN_HIDDEN2, NN_HIDDEN)
+    b2 = genome[s3:s4]
+    w3 = genome[s4:s5].reshape(NN_OUTPUT, NN_HIDDEN2)
+    b3 = genome[s5:]
+    h1 = np.tanh(w1 @ inputs + b1)
+    h2 = np.tanh(w2 @ h1 + b2)
+    return w3 @ h2 + b3
+
+
+def _decide_move(genome, cr, enemy_bodies, collision_cells,
+                 food_cells, mountains, rivers, params, rng_):
+    inputs = _build_inputs(cr, food_cells, enemy_bodies, mountains, rivers, params)
+    scores = _nn_forward(genome, inputs) + rng_.random(NN_OUTPUT) * 1e-3
+    board = params.board
+    for idx in np.argsort(scores)[::-1]:
+        action = int(idx)
+        dr, dc = CARDINALS[action]
         new_cells = {(r + dr, c + dc) for (r, c) in cr.cells}
         if any(r < 0 or r >= board or c < 0 or c >= board for r, c in new_cells):
             continue
         if new_cells & collision_cells:
             continue
+        cr.last_action = action
         return new_cells
-    return set(cr.cells)
+    return set(cr.cells)  # all directions blocked; last_action unchanged
 
 
 def _grow(cr, food_cells, occupied_by_others, rng_, board):
@@ -295,25 +347,29 @@ def _dilate8(grid):
 
 
 class World:
-    def __init__(self, genomes, rng_, params):
+    def __init__(self, genomes, rng_, params, biomes=None, corner_order=None):
         self.rng = rng_
         self.genomes = genomes
         self.params = params
         self._next_uid = 0
-        self.mountains, self.rivers = _spawn_biomes(rng_, params)
+        if biomes is not None:
+            self.mountains, self.rivers = biomes
+        else:
+            self.mountains, self.rivers = _spawn_biomes(rng_, params)
         self.creatures = []
+        _corners = [CORNERS[j] for j in (corner_order if corner_order is not None else range(3))]
         for i in range(3):
             self.creatures.append(
-                self._new_creature(i + 1, _make_body(rng_, CORNERS[i], params))
+                self._new_creature(i + 1, _make_body(rng_, _corners[i], params))
             )
         self.food_cells = set()
+        self._fill_food()
         self.step_no = 0
         # Per-team aggregate stats (index = team_id - 1)
         self.food_eaten = [0, 0, 0]
         self.kills_dealt = [0.0, 0.0, 0.0]
-        self.max_size = [params.init_body_size] * 3
         self.survival_steps = [0, 0, 0]
-        self.repro_events = [0, 0, 0]
+        self.stationary_steps_total = [0, 0, 0]
         self.done = False
         self.end_reason = None
 
@@ -342,7 +398,21 @@ class World:
     def alive_teams(self):
         return {cr.team_id for cr in self.creatures if cr.alive and cr.cells}
 
+    def _fill_food(self):
+        board = self.params.board
+        occupied = set(self.food_cells)
+        for cr in self.creatures:
+            occupied |= cr.cells
+        while len(self.food_cells) < self.params.food_target:
+            f = _free_cell(self.rng, occupied, board)
+            if not f:
+                break
+            self.food_cells.add(f)
+            occupied.add(f)
+
     def _spawn_food(self):
+        if not self.params.food_respawn:
+            return
         board = self.params.board
         occupied = set(self.food_cells)
         for cr in self.alive_creatures():
@@ -385,16 +455,9 @@ class World:
             uid = cr.uid
             tid = cr.team_id
             enemy_bodies = [snapshot[u] for u in snapshot if team_by_uid[u] != tid]
-            mate_cells = set()
-            collision = set()
-            for u in snapshot:
-                if u == uid:
-                    continue
-                collision |= snapshot[u]
-                if team_by_uid[u] == tid:
-                    mate_cells |= snapshot[u]
+            collision = set().union(*(snapshot[u] for u in snapshot if u != uid))
             plans[uid] = _decide_move(
-                self.genomes[tid - 1], cr, enemy_bodies, mate_cells, collision,
+                self.genomes[tid - 1], cr, enemy_bodies, collision,
                 self.food_cells, self.mountains, self.rivers, self.params, self.rng,
             )
 
@@ -414,6 +477,14 @@ class World:
             cr_by_uid[uid].cells = set(plan)
             claimed |= plan
 
+        for uid, cr in cr_by_uid.items():
+            if uid in plans:
+                if frozenset(cr.cells) == snapshot[uid]:
+                    cr.stationary_steps += 1
+                    self.stationary_steps_total[cr.team_id - 1] += 1
+                else:
+                    cr.stationary_steps = 0
+
     def _eat_phase(self):
         alive = self.alive_creatures()
         for cr in alive:
@@ -422,6 +493,7 @@ class World:
                 continue
             self.food_cells -= eaten
             cr.hunger = 0
+            cr.steps_since_ate = 0
             self.food_eaten[cr.team_id - 1] += len(eaten)
             others_cells = set()
             for oc in alive:
@@ -476,11 +548,12 @@ class World:
             if not v_cr.cells:
                 v_cr.alive = False
 
+            victim_size_factor = len(bodies[victim_uid]) / 10.0
             for local_idx, atk_uid in enumerate(larger):
                 kill_count = int((attribution == local_idx).sum())
                 if kill_count == 0:
                     continue
-                self.kills_dealt[team_of[atk_uid] - 1] += kill_count
+                self.kills_dealt[team_of[atk_uid] - 1] += kill_count * victim_size_factor
                 a_cr = cr_by_uid[atk_uid]
                 if not a_cr.alive:
                     continue
@@ -503,8 +576,6 @@ class World:
                 continue
             if len(cr.cells) < self.params.repro_threshold:
                 continue
-            if self.genomes[tid - 1][G_REPRO_EAGERNESS] <= self.params.repro_gene_threshold:
-                continue
             halves = _split_cells(cr.cells)
             if halves is None:
                 continue
@@ -514,7 +585,6 @@ class World:
             child = self._new_creature(tid, give)
             new_children.append(child)
             counts[tid - 1] += 1
-            self.repro_events[tid - 1] += 1
         self.creatures.extend(new_children)
 
     def _hunger_phase(self):
@@ -524,9 +594,12 @@ class World:
                 and self.rivers
                 and any(c in self.rivers for c in cr.cells)
             )
-            if on_river:
-                continue
-            cr.hunger += 1
+            if not on_river:
+                cr.hunger += 1
+            cr.steps_since_ate += 1
+            if cr.stationary_steps > self.params.stagnation_threshold:
+                excess = cr.stationary_steps - self.params.stagnation_threshold
+                cr.hunger += int(self.params.stagnation_hunger_penalty * excess)
             if cr.hunger > self.params.max_hunger and \
                     (cr.hunger - self.params.max_hunger) % self.params.starve_period == 0:
                 _shrink(cr)
@@ -546,8 +619,6 @@ class World:
         for t in range(3):
             if (t + 1) in alive_now:
                 self.survival_steps[t] += 1
-                if biomass[t] > self.max_size[t]:
-                    self.max_size[t] = biomass[t]
 
         self.step_no += 1
         n_alive_teams = len(alive_now)
@@ -561,19 +632,22 @@ class World:
     def fitness(self):
         p = self.params
         biomass = self.team_biomass()
+        survivors = self.alive_teams()
         winner_idx = None
-        if self.end_reason == "winner":
-            survivors = self.alive_teams()
-            if len(survivors) == 1:
-                winner_idx = next(iter(survivors)) - 1
+        if self.end_reason == "winner" and len(survivors) == 1:
+            winner_idx = next(iter(survivors)) - 1
         out = []
         for t in range(3):
             bonus = p.win_bonus if t == winner_idx else 0.0
+            if t == winner_idx:
+                bonus += p.win_speed_bonus * (p.stalemate_cap - self.step_no)
+            bonus += p.survive_bonus if (t + 1) in survivors else 0.0
             out.append(
                 p.w_kill * self.kills_dealt[t]
                 + p.w_food * self.food_eaten[t]
                 + p.w_size * biomass[t]
                 + p.w_surv * self.survival_steps[t]
+                - p.w_stagnation * self.stationary_steps_total[t]
                 + bonus
             )
         return out
