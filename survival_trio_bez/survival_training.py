@@ -9,7 +9,9 @@ export by the headless runner.
 """
 
 import csv
+import dataclasses
 import json
+from collections import defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -58,9 +60,15 @@ def mutate(g, rng_):
     return np.clip(out, -2.0, 2.0)
 
 
-def crossover(a, b, rng_):
-    mask = rng_.random(GENOME_SIZE) < 0.5
-    return np.where(mask, a, b)
+def crossover(a, b, rng_, eta=8):
+    u = rng_.uniform(0.0, 1.0, GENOME_SIZE)
+    beta = np.where(
+        u <= 0.5,
+        (2.0 * u) ** (1.0 / (eta + 1)),
+        (1.0 / (2.0 * (1.0 - u))) ** (1.0 / (eta + 1)),
+    )
+    child = 0.5 * ((1.0 + beta) * a + (1.0 - beta) * b)
+    return np.clip(child, -2.0, 2.0)
 
 
 def tournament(pop, scores, rng_):
@@ -96,7 +104,6 @@ class Trainer:
         self.metrics = []
         self.total_wins = [0, 0, 0]
         self.demo_gen = 0
-        self.best_genomes_saved = False
         self._last_scores = [np.zeros(pop) for _ in range(3)]
         self._biomes = load_or_create_biomes(rng_, self.base_params)
         self.world = World([c.copy() for c in self.champions], rng_,
@@ -189,7 +196,7 @@ class Trainer:
             self.evaluate_and_breed()
 
     # -- output -----------------------------------------------------------
-    def save_best_genomes(self, path):
+    def save_champions(self, path):
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
         data = {
@@ -198,38 +205,14 @@ class Trainer:
             "teams": [
                 {
                     "team": LABELS[t],
-                    "best_score": self.champ_score[t],
+                    "score": round(self.champ_score[t], 3),
                     "genome": self.champions[t].tolist(),
                 }
                 for t in range(3)
             ],
         }
         path.write_text(json.dumps(data, indent=2), encoding="utf-8")
-        self.best_genomes_saved = True
-        print(f"saved best genomes to {path}")
-        return path
-
-    def save_last_generation(self, path):
-        path = Path(path)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        champ_genomes = [self.champions[t].tolist() for t in range(3)]
-        fields = ["team", "genome_index", "score", "is_champion"]
-        with path.open("w", newline="", encoding="utf-8") as fh:
-            writer = csv.DictWriter(fh, fieldnames=fields)
-            writer.writeheader()
-            for t in range(3):
-                sorted_idx = sorted(range(self.pop),
-                                    key=lambda i: self._last_scores[t][i], reverse=True)
-                for rank, i in enumerate(sorted_idx):
-                    genome = self.pops[t][i]
-                    row = {
-                        "team": LABELS[t],
-                        "genome_index": rank + 1,
-                        "score": round(float(self._last_scores[t][i]), 3),
-                        "is_champion": genome.tolist() == champ_genomes[t],
-                    }
-                    writer.writerow(row)
-        print(f"saved last generation genomes to {path}")
+        print(f"saved champions to {path}")
         return path
 
     def save_metrics(self, path):
@@ -245,24 +228,52 @@ class Trainer:
         print(f"saved metrics to {path}")
         return path
 
-    def save_summary(self, path, seed):
+    def save_run_info(self, path, seed):
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
+
+        # Aggregate per-season stats across all teams and generations
+        season_data = defaultdict(lambda: {
+            "best_fitness": [], "mean_fitness": [], "diversity": [], "win_rate": []
+        })
+        for row in self.metrics:
+            s = row["season"]
+            for label in LABELS:
+                season_data[s]["best_fitness"].append(row[f"{label}_best"])
+                season_data[s]["mean_fitness"].append(row[f"{label}_mean"])
+                season_data[s]["diversity"].append(row[f"{label}_diversity"])
+                season_data[s]["win_rate"].append(row[f"{label}_win_rate"])
+
+        per_season = {
+            s: {
+                "generations_run": len(d["best_fitness"]) // len(LABELS),
+                "avg_best_fitness": round(float(np.mean(d["best_fitness"])), 3),
+                "avg_mean_fitness": round(float(np.mean(d["mean_fitness"])), 3),
+                "avg_diversity": round(float(np.mean(d["diversity"])), 4),
+                "avg_win_rate": round(float(np.mean(d["win_rate"])), 3),
+            }
+            for s, d in season_data.items()
+        }
+
+        config = {
+            f.name: list(v) if isinstance(v, tuple) else v
+            for f, v in zip(
+                dataclasses.fields(self.base_params),
+                dataclasses.astuple(self.base_params),
+            )
+        }
+
         data = {
             "saved_at": datetime.now(timezone.utc).isoformat(),
             "seed": seed,
             "generations": self.gen,
             "season_length": self.season_length,
+            "pop": self.pop,
+            "config": config,
             "total_wins": {LABELS[t]: self.total_wins[t] for t in range(3)},
-            "final_champions": [
-                {
-                    "team": LABELS[t],
-                    "best_score": self.champ_score[t],
-                    "genome": self.champions[t].tolist(),
-                }
-                for t in range(3)
-            ],
+            "champion_scores": {LABELS[t]: round(self.champ_score[t], 3) for t in range(3)},
+            "per_season": per_season,
         }
         path.write_text(json.dumps(data, indent=2), encoding="utf-8")
-        print(f"saved summary to {path}")
+        print(f"saved run info to {path}")
         return path

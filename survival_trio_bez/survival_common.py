@@ -8,6 +8,7 @@ down (see ``run_experiment.py`` and ``survival_trio_bez.py``).
 """
 
 from dataclasses import dataclass, replace
+from pathlib import Path
 
 import numpy as np
 
@@ -29,13 +30,13 @@ GENOME_SIZE = (NN_HIDDEN * NN_INPUT + NN_HIDDEN
                + NN_HIDDEN2 * NN_HIDDEN + NN_HIDDEN2
                + NN_OUTPUT * NN_HIDDEN2 + NN_OUTPUT)
 POP = 20
-GENERATIONS = 200
-SEASON_LENGTH = 50       # generations per season before cycling to the next
-TOURNAMENT_K = 6
+GENERATIONS = 100
+SEASON_LENGTH = 25       # generations per season before cycling to the next
+TOURNAMENT_K = 4
 ELITE = 2
 N_EVALS = 3          # matches per genome per generation; averaging reduces fitness noise
-MUT_SIGMA = 0.1
-MUT_RATE = 0.7
+MUT_SIGMA = 0.15
+MUT_RATE = 0.1
 
 # Render timing
 FRAME_INTERVAL = 10
@@ -71,8 +72,8 @@ class SimParams:
     init_body_size: int = INIT_BODY_SIZE
 
     # Hunger / food
-    max_hunger: int = 80
-    starve_period: int = 10
+    max_hunger: int = 120
+    starve_period: int = 15
     food_target: int = 40
     spawn_tries: int = 6
     river_immunity: bool = False         # rivers no longer stop hunger
@@ -93,11 +94,11 @@ class SimParams:
 
     # Fitness weights
     w_kill: float = 0
-    w_food: float = 0
+    w_food: float = 0.2
     w_size: float = 0
     w_surv: float = 1
     w_stagnation: float = 1.0
-    win_bonus: float = 0
+    win_bonus: float = 100
     win_speed_bonus: float = 0.0
     survive_bonus: float = 0
 
@@ -161,14 +162,25 @@ def apply_season(base, season):
             food_target=max(10, int(base.food_target * 0.85)),
         )
     if season == WINTER:
-        # Harsh: scarce food, cold drains faster, mountains give shelter, no breeding
+        # Cold: scarce food, cold drains faster, mountains give shelter, no breeding
         return replace(
             base,
-            food_target=max(10, int(base.food_target * 0.55)),
-            max_hunger=max(8, int(base.max_hunger * 0.7)),
-            starve_period=max(4, base.starve_period - 2),
-            stagnation_hunger_penalty=base.stagnation_hunger_penalty * 1.5,
-            mountain_combat_bonus=18.0,
+            food_target=max(10, int(base.food_target * 0.65)),
+            max_hunger=max(10, int(base.max_hunger * 0.8)),
+            starve_period=max(5, base.starve_period - 1),
+            stagnation_hunger_penalty=base.stagnation_hunger_penalty * 1.2,
+            mountain_combat_bonus=15.0,
             repro_allowed=False,
         )
     raise ValueError(f"unknown season {season!r}")
+
+
+def next_run_dir(base: Path) -> Path:
+    """Return the next available ``base/run_N`` directory (does not create it)."""
+    base.mkdir(parents=True, exist_ok=True)
+    existing = [
+        int(p.name.split("_")[1])
+        for p in base.iterdir()
+        if p.is_dir() and p.name.startswith("run_") and p.name.split("_")[1].isdigit()
+    ]
+    return base / f"run_{max(existing, default=-1) + 1}"
