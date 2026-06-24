@@ -27,6 +27,7 @@ from survival_common import (
     STEPS_PER_FRAME,
     TEAM_COLOR_ARR,
     TEAM_COLORS,
+    next_run_dir,
     season_for_generation,
 )
 from survival_training import Trainer
@@ -114,9 +115,12 @@ def main():
                 update_fit_lines()
                 trainer.start_demo()
             else:
-                if not trainer.best_genomes_saved:
-                    out = Path(__file__).with_name("outputs") / "best_genomes.json"
-                    trainer.save_best_genomes(out)
+                out_dir = next_run_dir(Path(__file__).with_name("outputs"))
+                out_dir.mkdir(parents=True, exist_ok=True)
+                trainer.save_metrics(out_dir / "metrics.csv")
+                trainer.save_run_info(out_dir / "run_info.json", seed=seed_seq.entropy)
+                trainer.save_champions(out_dir / "champions.json")
+                print(f"[run]  saved to {out_dir.name}")
                 anim_ref["anim"].event_source.stop()
                 title.set_text(f"training complete - final demo ended ({w.end_reason})")
                 return [im, title, status]
